@@ -234,14 +234,33 @@ After the first flash, every update goes over BLE from the app.
 
 ### Official dongle: one-time migration to MCUboot
 
-1. Press the dongle's **RESET** button. The red LED pulses and the Nordic bootloader appears as a COM port. Then run `flash_dongle.bat COMxx`, which installs **only MCUboot** through `nrfutil`.
-2. Unplug, then **hold SW1 while plugging back in**. MCUboot starts its USB serial recovery and a new COM port appears. Upload the app:
+A brand-new dongle runs only the factory Nordic bootloader, so bring-up takes two
+steps: install MCUboot **through the Nordic bootloader**, then load the app
+**through MCUboot**. The catch is that the two bootloaders are entered with
+**different buttons** and enumerate as **different COM ports** — always check the
+port name to confirm which mode you're in before running a command:
+
+| Mode | How to enter it | Port (Device Manager → Ports) | LED |
+|---|---|---|---|
+| **Nordic bootloader** (step 1) | Press **RESET** (side-edge button). A brand-new dongle is often already here on first plug-in. | `nRF52 SDFU USB` — VID `1915` | Red pulsing |
+| **MCUboot serial recovery** (step 2) | Hold **SW1** (flat-top user button) while plugging in | `USB Serial Device` — VID `2FE3` | No red pulse |
+
+> **Two buttons, easy to mix up.** **RESET** is on the side edge (it resets the
+> chip / enters the Nordic bootloader); **SW1** is the round button on the flat
+> top face (the user button). If step 2 keeps landing back in the Nordic
+> bootloader (red pulse, `nRF52 SDFU USB`), you're pressing RESET — use the
+> flat-top SW1 instead.
+
+1. Put the dongle in the **Nordic bootloader** (press **RESET**, or just plug a new one in) so it shows as `nRF52 SDFU USB (COMxx)`. Run `flash_dongle.bat COMxx`, which installs **only MCUboot** through `nrfutil`. It should report `Device programmed`.
+2. Unplug, then **hold SW1 (flat top) while plugging back in** — *not* RESET. MCUboot's recovery appears as `USB Serial Device (COMyy)`. Upload the app:
    ```
    pip install smpmgr
    smpmgr --port COMyy image upload build_nRF52840\BLE_Password\zephyr\zephyr.signed.bin
    smpmgr --port COMyy os reset
    ```
-3. Replug. The app runs.
+   - On Windows, if `smpmgr` aborts with a `UnicodeEncodeError` from its progress-bar spinner, run it in Python UTF-8 mode: `set PYTHONUTF8=1` (PowerShell: `$env:PYTHONUTF8=1`) in the same shell first.
+   - The `WARNING ... ENOTSUP reading MCUMgr parameters` line is harmless — the upload still runs.
+3. Replug. The app runs: it enumerates as a **USB keyboard** (no COM port — VID `2FE3` PID `0008`) and opens its config window (blinking blue). Pair it from the app (hold SW1, Save) to finish bring-up.
 
 Only MCUboot goes through the Nordic bootloader. The Nordic bootloader
 CRC-checks what it flashed on every boot, so an app installed that way would
