@@ -6,9 +6,12 @@ The dongle plugs into your PC and acts as a USB keyboard. It listens for a
 Bluetooth LE beacon broadcast by your phone and estimates how close the phone
 is from its signal strength:
 
-- **Phone close + short button press** → the dongle types your password 1 and presses Enter.
-- **Phone close + long (~1 s) button press** → the dongle types your username 2 + Tab + password 2 and presses Enter.
-- **Phone walks away** (or its beacon disappears) → the dongle presses **Win+L** and locks the PC.
+- **Phone close + 1 tap** → the dongle types your password 1 and presses Enter.
+- **Phone close + long (~1 s) press** → username 2 + Tab + password 2 + Enter.
+- **Phone close + 2 taps** → your current **2FA (TOTP) code** + Enter (fw 1.6.0+).
+- **Phone close + 3 / 4 taps** → login 3 / login 4 (fw 1.6.0+).
+- **Phone walks away** (or its beacon disappears) → the dongle presses **Win+L** and locks the PC, after a short LED warning (fw 1.6.0+).
+- **Phone comes back into range** (beacon seen again after being gone) → the dongle nudges the **mouse** 5 times, 250 ms apart, to wake the PC (fw 1.6.0+; 1.5.0 pressed Up arrow).
 
 A companion Android app (in [`android/`](android/)) broadcasts the beacon,
 configures the dongle over BLE, and carries the dongle firmware so the dongle
@@ -68,6 +71,7 @@ PC will lock — until you nudge it; that's why it's off unless you turn it on.
 | Solid red | Phone seen but too far away |
 | Solid green | Phone is close: the button will type |
 | Fast blink | Firmware update armed / in progress |
+| Rapid green/red flicker | Lock warning: the phone left the green zone; the PC locks in 3 s unless it comes back (fw 1.6.0+) |
 | 3 green blinks | Pairing complete (password + beacon key received) |
 | 6 fast red blinks | Threshold values rejected (e.g. green ≤ blue); defaults used |
 
@@ -76,20 +80,45 @@ doesn't flicker between zones.
 
 The Raytac MDBT50Q-RX dongle has a single LED, so it shows the same states as
 blink patterns: slow blink = config window, solid = close, fast blink = far,
-off = not seen.
+off = not seen, rapid flicker = lock warning.
 
 ### Button (while green)
 
-Timing is by how long you hold before releasing:
+Short presses (< 0.6 s) are **taps**; taps less than 0.4 s apart count as one
+gesture, acted on 0.4 s after the last tap (fw 1.6.0+):
 
-| Hold | Action |
+| Gesture | Action |
 |---|---|
-| < 0.6 s | Type **password 1** + Enter |
-| 0.6 – 2.5 s | Type **username 2** + Tab + **password 2** + Enter (a login form). The username part is skipped if not set. Nothing is typed if password 2 isn't set. |
-| 2.5 – 5 s | Nothing (lets you back out) |
-| 5 s | Type a **status dump** (see below) |
+| 1 tap | Type **password 1** + Enter |
+| 2 taps | Type the current **2FA code** (TOTP, 6 digits) + Enter. Nothing if no 2FA secret is set. |
+| 3 taps | Type [**username 3** + Tab +] **password 3** + Enter. Nothing if password 3 isn't set. |
+| 4 taps | Type [**username 4** + Tab +] **password 4** + Enter. Nothing if password 4 isn't set. |
+| Hold 0.6 – 2.5 s | Type [**username 2** + Tab +] **password 2** + Enter (a login form). Only on its own, not after taps. |
+| Hold 2.5 – 5 s | Nothing (lets you back out) |
+| Hold 5 s | Type a **status dump** (see below) |
 
-Leaving the green zone, or losing the beacon for 5 s, locks the PC with Win+L.
+**Locking.** Leaving the green zone starts a **3-second lock warning** (LED
+flickers green/red); the PC locks with Win+L unless the phone is back in green
+by then (a body or desk briefly shadowing the phone no longer locks you out).
+Losing the beacon altogether for 5 s still locks at once.
+
+**Waking (fw 1.5.0+).** When the beacon is seen again after being lost (or for
+the first time after boot/pairing), the dongle wakes the PC 5 times, 250 ms
+apart, to lift the lock-screen curtain. Since 1.6.0 each wake is a 1-pixel
+**mouse nudge** (a second USB HID interface), so nothing is typed into whatever
+window has focus; 1.5.0 pressed Up arrow. It fires on the first valid sighting
+at any signal strength. The typing gestures also wake the PC with a nudge first.
+
+**2FA codes.** Paste the site's 2FA *secret* (the base32 text shown under the
+QR code, e.g. `JBSW Y3DP EHPK 3PXP`) into the app. The dongle gets the raw key
+(sealed, RAM only, like the passwords) and the phone's clock at every send, and
+computes standard RFC 6238 codes (HMAC-SHA1, 30 s, 6 digits) itself.
+
+**Calibration.** In the app, tick *"Calibrate Green from where the phone is
+now"* and send with the phone where it normally sits. While connected, the
+dongle measures the phone's beacon for ~4 s and Green is set 6 dB below the
+average. It's app-only (button held + fingerprint), so nobody can widen your
+green zone from the dongle alone.
 
 **Fail-safe (1.2.2+):** a hardware watchdog resets the dongle if the firmware
 ever hangs or crashes. The boot after a watchdog reset **locks the PC**,
@@ -324,6 +353,11 @@ Service `9f1b0001-5c3a-4e8e-9c2a-1a2b3c4d5e6f`. The dongle advertises as `BLE_Pa
 | `…000B` | Key ID (4 bytes; empty = not paired). The app sends the key only if this doesn't match — and since the key is RAM-only (1.3.0+), after a power-cycle this reads empty, so the app re-sends it every boot. | read |
 | `…000C` | Session: read the dongle's ephemeral ECDH public key, write the phone's (65-byte uncompressed P-256 points) | read / write |
 | `…000D` | Identity: the dongle's persistent public key (fw 1.4.0+). The app pins it and verifies it every session, so a fake/relayed dongle is rejected. | read |
+| `…000E` / `…000F` | Password 3 / Username 3 (sealed, empty = clear; fw 1.6.0+) | write* |
+| `…0010` / `…0011` | Password 4 / Username 4 (sealed, empty = clear; fw 1.6.0+) | write* |
+| `…0012` | TOTP secret, raw key bytes ≤ 64 (sealed, empty = clear; fw 1.6.0+) | write* |
+| `…0013` | Calibrate: write `0x01` (needs the beacon key) → dongle scans the phone's beacon for 4 s; read → `status` (1 running, 2 done, 3 failed), `avg_rssi` (int8), `count` | read / write* |
+| `…0014` | Clock: 4-byte LE Unix seconds, for TOTP (fw 1.6.0+) | write* |
 
 \* Accepted only during the config window **and while the button is held**.
 Password 1, password 2, username 2 and the beacon key must be **sealed** with

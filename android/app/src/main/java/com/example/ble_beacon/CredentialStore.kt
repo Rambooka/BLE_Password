@@ -40,7 +40,18 @@ import javax.crypto.spec.GCMParameterSpec
  * (that is inherent to root); biometric protects it at rest and gates its use.
  */
 object CredentialStore {
-    data class Creds(val password: String, val username2: String, val password2: String)
+    // Slots 3/4 and the TOTP secret (base32 text) were added in 1.6.0; blobs
+    // saved by older app versions simply load them as "".
+    data class Creds(
+        val password: String,
+        val username2: String,
+        val password2: String,
+        val username3: String = "",
+        val password3: String = "",
+        val username4: String = "",
+        val password4: String = "",
+        val totpSecret: String = "",
+    )
 
     private const val PREFS = "ble_password_creds"
     private const val KEY_BLOB = "creds_blob"          // base64(iv(12) | ciphertext+tag)
@@ -226,7 +237,10 @@ object CredentialStore {
     private fun serialize(c: Creds): ByteArray {
         val bos = ByteArrayOutputStream()
         DataOutputStream(bos).use { out ->
-            for (s in listOf(c.password, c.username2, c.password2)) {
+            for (s in listOf(
+                c.password, c.username2, c.password2,
+                c.username3, c.password3, c.username4, c.password4, c.totpSecret,
+            )) {
                 val b = s.toByteArray(Charsets.UTF_8)
                 out.writeShort(b.size)
                 out.write(b)
@@ -238,12 +252,13 @@ object CredentialStore {
     private fun deserialize(data: ByteArray): Creds {
         DataInputStream(ByteArrayInputStream(data)).use { ins ->
             fun next(): String {
+                if (ins.available() == 0) return ""   // older (3-field) blob
                 val n = ins.readUnsignedShort()
                 val b = ByteArray(n)
                 ins.readFully(b)
                 return String(b, Charsets.UTF_8)
             }
-            return Creds(next(), next(), next())
+            return Creds(next(), next(), next(), next(), next(), next(), next(), next())
         }
     }
 }

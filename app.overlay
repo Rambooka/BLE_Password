@@ -14,4 +14,13 @@
 		in-report-size = <64>;
 		in-polling-period-us = <1000>;
 	};
+
+	/* fw 1.6.0+: HID mouse, only used for the wake nudge (types nothing). */
+	hid_dev_1: hid_dev_1 {
+		compatible = "zephyr,hid-device";
+		interface-name = "HID1";
+		protocol-code = "none";
+		in-report-size = <64>;
+		in-polling-period-us = <1000>;
+	};
 };

@@ -44,6 +44,23 @@ object Config {
     // it at first pairing and verifies it every session (authenticates the dongle).
     val IDENTITY_UUID: UUID = UUID.fromString("9f1b000d-5c3a-4e8e-9c2a-1a2b3c4d5e6f")
 
+    // fw 1.6.0+: slots 3 / 4 (3 / 4 taps), sealed, empty = clear.
+    val PASSWORD3_UUID: UUID = UUID.fromString("9f1b000e-5c3a-4e8e-9c2a-1a2b3c4d5e6f")
+    val USERNAME3_UUID: UUID = UUID.fromString("9f1b000f-5c3a-4e8e-9c2a-1a2b3c4d5e6f")
+    val PASSWORD4_UUID: UUID = UUID.fromString("9f1b0010-5c3a-4e8e-9c2a-1a2b3c4d5e6f")
+    val USERNAME4_UUID: UUID = UUID.fromString("9f1b0011-5c3a-4e8e-9c2a-1a2b3c4d5e6f")
+    // TOTP secret (raw bytes, sealed; 2 taps types the code). Empty = clear.
+    val TOTP_KEY_UUID: UUID = UUID.fromString("9f1b0012-5c3a-4e8e-9c2a-1a2b3c4d5e6f")
+    // Calibrate: write 0x01 → the dongle scans our beacon for ~4 s; read →
+    // status (1 running, 2 done, 3 failed), average RSSI (signed), sample count.
+    val CALIBRATE_UUID: UUID = UUID.fromString("9f1b0013-5c3a-4e8e-9c2a-1a2b3c4d5e6f")
+    // Clock for TOTP: 4 bytes little-endian Unix seconds.
+    val TIME_UUID: UUID = UUID.fromString("9f1b0014-5c3a-4e8e-9c2a-1a2b3c4d5e6f")
+
+    /** Calibrated green = measured average − this margin (dB): a little slack
+     *  for moving around at the desk.  The dongle adds 4 dB hysteresis on top. */
+    const val CAL_MARGIN_DB = 6
+
     // The dongle's advertised name (CONFIG_BT_DEVICE_NAME in firmware).
     const val DONGLE_NAME = "BLE_Password"
 

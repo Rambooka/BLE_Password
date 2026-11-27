@@ -78,6 +78,7 @@
 
 #include "beacon_auth.h"
 #include "cfg_crypto.h"
+#include "totp.h"
 
 LOG_MODULE_REGISTER(ble_password, LOG_LEVEL_INF);
 
@@ -101,6 +102,24 @@ LOG_MODULE_REGISTER(ble_password, LOG_LEVEL_INF);
 #define MEDIUM_PRESS_MS      600
 #define LONG_PRESS_MS        2500
 
+/* Tap counting (fw 1.6.0+): short presses less than TAP_GAP_MS apart form one
+ * gesture, acted on TAP_GAP_MS after the last release (so a single tap now
+ * types ~0.4 s later than before):
+ *   1 tap → password 1 · 2 taps → TOTP code · 3 taps → slot 3 · 4 taps → slot 4
+ * A medium press only counts on its own (not after taps). */
+#define TAP_GAP_MS           400
+
+/* Lock grace (fw 1.6.0+): leaving GREEN by signal strength (RED/BLUE zone)
+ * doesn't lock at once — the LED warns for LOCK_GRACE_MS first, and coming back
+ * to GREEN cancels it (a body or desk briefly shadowing the phone).  Losing the
+ * beacon altogether still locks at BEACON_TIMEOUT_MS. */
+#define LOCK_GRACE_MS        3000
+
+/* Calibration (fw 1.6.0+, app-driven): while the app is connected (button held)
+ * the dongle scans the phone's beacon for CAL_MS and reports the average RSSI;
+ * the app turns that into the green threshold. */
+#define CAL_MS               4000
+
 /* RSSI sanity bounds (dBm) and zone hysteresis (dB).  The hysteresis is a guard
  * band so an average hovering on a threshold doesn't flip-flop between zones
  * (which would otherwise re-lock the PC repeatedly). */
@@ -117,6 +136,18 @@ LOG_MODULE_REGISTER(ble_password, LOG_LEVEL_INF);
 static char password_str[PASSWORD_MAX_LEN + 1];    /* RAM-only; "" = not set */
 static char password2_str[PASSWORD_MAX_LEN + 1];   /* optional; "" = not set */
 static char username2_str[PASSWORD_MAX_LEN + 1];   /* optional; typed + TAB before password 2 */
+/* Slots 3 and 4 (fw 1.6.0+, 3 / 4 taps): optional, same rules as slot 2. */
+static char password3_str[PASSWORD_MAX_LEN + 1];
+static char username3_str[PASSWORD_MAX_LEN + 1];
+static char password4_str[PASSWORD_MAX_LEN + 1];
+static char username4_str[PASSWORD_MAX_LEN + 1];
+/* TOTP secret (fw 1.6.0+, 2 taps): raw key bytes, RAM only like the rest. */
+static uint8_t totp_key[TOTP_KEY_MAX_LEN];
+static size_t  totp_key_len;               /* 0 = not set */
+/* Wall clock for TOTP: the phone sends Unix time in the config window (gated
+ * like the thresholds); now = time_unix_base + uptime since then.  0 = unset. */
+static uint32_t time_unix_base;
+static int64_t  time_uptime_base_ms;
 /* Rolling-beacon key shared with the owner's phone (see beacon_auth.h).  RAM
  * only: re-sent by the app every boot (the key-ID read returns empty, so the
  * app always re-pairs). */
@@ -170,12 +201,37 @@ static volatile bool key_received;
 	BT_UUID_128_ENCODE(0x9f1b000c, 0x5c3a, 0x4e8e, 0x9c2a, 0x1a2b3c4d5e6f)
 #define CFG_IDENT_UUID_VAL \
 	BT_UUID_128_ENCODE(0x9f1b000d, 0x5c3a, 0x4e8e, 0x9c2a, 0x1a2b3c4d5e6f)
+/* fw 1.6.0+:
+ * Password3:9f1b000e (sealed write; empty = clear)   Username3:9f1b000f (same)
+ * Password4:9f1b0010 (same)                           Username4:9f1b0011 (same)
+ * TotpKey:  9f1b0012 (sealed write, raw key bytes 0..64; empty = clear)
+ * Calibrate:9f1b0013 (write 0x01 = start (gated); read = status[1] avg_rssi[1] n[1])
+ * Time:     9f1b0014 (write 4 bytes LE Unix seconds, gated like the thresholds) */
+#define CFG_PW3_UUID_VAL \
+	BT_UUID_128_ENCODE(0x9f1b000e, 0x5c3a, 0x4e8e, 0x9c2a, 0x1a2b3c4d5e6f)
+#define CFG_USER3_UUID_VAL \
+	BT_UUID_128_ENCODE(0x9f1b000f, 0x5c3a, 0x4e8e, 0x9c2a, 0x1a2b3c4d5e6f)
+#define CFG_PW4_UUID_VAL \
+	BT_UUID_128_ENCODE(0x9f1b0010, 0x5c3a, 0x4e8e, 0x9c2a, 0x1a2b3c4d5e6f)
+#define CFG_USER4_UUID_VAL \
+	BT_UUID_128_ENCODE(0x9f1b0011, 0x5c3a, 0x4e8e, 0x9c2a, 0x1a2b3c4d5e6f)
+#define CFG_TOTP_UUID_VAL \
+	BT_UUID_128_ENCODE(0x9f1b0012, 0x5c3a, 0x4e8e, 0x9c2a, 0x1a2b3c4d5e6f)
+#define CFG_CAL_UUID_VAL \
+	BT_UUID_128_ENCODE(0x9f1b0013, 0x5c3a, 0x4e8e, 0x9c2a, 0x1a2b3c4d5e6f)
+#define CFG_TIME_UUID_VAL \
+	BT_UUID_128_ENCODE(0x9f1b0014, 0x5c3a, 0x4e8e, 0x9c2a, 0x1a2b3c4d5e6f)
 
 /* Short IDs bound into each sealed write (low byte of the UUID). */
 #define SEAL_ID_PASSWORD   0x02
 #define SEAL_ID_PASSWORD2  0x08
 #define SEAL_ID_USERNAME2  0x09
 #define SEAL_ID_BEACON_KEY 0x0A
+#define SEAL_ID_PASSWORD3  0x0E
+#define SEAL_ID_USERNAME3  0x0F
+#define SEAL_ID_PASSWORD4  0x10
+#define SEAL_ID_USERNAME4  0x11
+#define SEAL_ID_TOTP_KEY   0x12
 
 static const struct bt_uuid_128 cfg_svc_uuid    = BT_UUID_INIT_128(CFG_SVC_UUID_VAL);
 static const struct bt_uuid_128 cfg_pw_uuid     = BT_UUID_INIT_128(CFG_PW_UUID_VAL);
@@ -189,6 +245,13 @@ static const struct bt_uuid_128 cfg_key_uuid    = BT_UUID_INIT_128(CFG_KEY_UUID_
 static const struct bt_uuid_128 cfg_keyid_uuid  = BT_UUID_INIT_128(CFG_KEYID_UUID_VAL);
 static const struct bt_uuid_128 cfg_session_uuid = BT_UUID_INIT_128(CFG_SESSION_UUID_VAL);
 static const struct bt_uuid_128 cfg_ident_uuid  = BT_UUID_INIT_128(CFG_IDENT_UUID_VAL);
+static const struct bt_uuid_128 cfg_pw3_uuid    = BT_UUID_INIT_128(CFG_PW3_UUID_VAL);
+static const struct bt_uuid_128 cfg_user3_uuid  = BT_UUID_INIT_128(CFG_USER3_UUID_VAL);
+static const struct bt_uuid_128 cfg_pw4_uuid    = BT_UUID_INIT_128(CFG_PW4_UUID_VAL);
+static const struct bt_uuid_128 cfg_user4_uuid  = BT_UUID_INIT_128(CFG_USER4_UUID_VAL);
+static const struct bt_uuid_128 cfg_totp_uuid   = BT_UUID_INIT_128(CFG_TOTP_UUID_VAL);
+static const struct bt_uuid_128 cfg_cal_uuid    = BT_UUID_INIT_128(CFG_CAL_UUID_VAL);
+static const struct bt_uuid_128 cfg_time_uuid   = BT_UUID_INIT_128(CFG_TIME_UUID_VAL);
 
 /* ---- LEDs --------------------------------------------------------------- */
 /* Official nRF52840 Dongle has 3 LEDs (blue/green/red).  The 3rd-party Raytac
@@ -228,6 +291,16 @@ enum kb_report_idx {
 
 UDC_STATIC_BUF_DEFINE(hid_report, KB_REPORT_COUNT);
 
+/* ---- HID mouse report (fw 1.6.0+) -------------------------------------- */
+/* A second HID interface, used only to wake the PC: a 1-pixel nudge and back
+ * wakes the screen and lifts the lock curtain without typing anything into
+ * whatever window has focus (the Up-arrow wake could land in a document). */
+static const uint8_t mouse_report_desc[] = HID_MOUSE_REPORT_DESC(2);
+#define MOUSE_REPORT_COUNT 4   /* buttons, X, Y, wheel */
+UDC_STATIC_BUF_DEFINE(mouse_report, MOUSE_REPORT_COUNT);
+static const struct device *mouse_dev;
+static bool mouse_ready;
+
 /* ---- Application state ------------------------------------------------- */
 
 typedef enum {
@@ -237,6 +310,8 @@ typedef enum {
 } beacon_state_t;
 
 static atomic_t current_state = ATOMIC_INIT(STATE_BLUE);
+/* 1 while a lock-grace countdown runs (left GREEN, not locked yet): LED warns. */
+static atomic_t lock_pending = ATOMIC_INIT(0);
 static bool hid_ready;
 static const struct device *hid_dev;
 
@@ -411,6 +486,8 @@ static void led_timer_fn(struct k_timer *t)
 	if (config_mode) {
 		/* DFU armed: fast blink so the user knows an update is in progress. */
 		on = dfu_armed ? (tick % 2) == 0 : (tick % 10) < 2;
+	} else if (atomic_get(&lock_pending)) {
+		on = (tick % 2) == 0;   /* lock grace: rapid flicker = "about to lock" */
 	} else {
 		switch ((beacon_state_t)atomic_get(&current_state)) {
 		case STATE_GREEN: on = true;           break;
@@ -427,6 +504,16 @@ static void led_timer_fn(struct k_timer *t)
 		gpio_pin_set_dt(&led_blue,  on ? 1 : 0);
 		gpio_pin_set_dt(&led_green, 0);
 		gpio_pin_set_dt(&led_red,   0);
+		return;
+	}
+
+	/* Lock grace: flash green/red alternately = "about to lock, come back". */
+	if (atomic_get(&lock_pending)) {
+		bool g = (tick % 2) == 0;
+
+		gpio_pin_set_dt(&led_blue,  0);
+		gpio_pin_set_dt(&led_green, g ? 1 : 0);
+		gpio_pin_set_dt(&led_red,   g ? 0 : 1);
 		return;
 	}
 
@@ -459,21 +546,90 @@ static void type_full_status(void); /* forward declaration */
 
 /* ---- Win+L lock work (runs in system work queue, safe to sleep) -------- */
 
+/* Set when the last HID action was a Win+L lock, cleared when we next type.
+ * The typing path waits longer after the wake nudge when coming from a lock (a
+ * Windows sign-in from a locked/sleeping screen is slow to accept input) than
+ * for a web prompt on an already-awake PC.  Starts 1: the first type after
+ * boot is treated as a sign-in. */
+static atomic_t last_was_lock = ATOMIC_INIT(1);
+
 static void lock_fn(struct k_work *w)
 {
 	ARG_UNUSED(w);
 	if (hid_ready) {
 		send_key(HID_KBD_MODIFIER_LEFT_UI, HID_KEY_L);
+		atomic_set(&last_was_lock, 1);
 	}
 }
 
 K_WORK_DEFINE(lock_work, lock_fn);
+
+/* ---- Phone-arrived wake (mouse-nudge burst) ----------------------------- */
+/* When the phone's beacon goes from not seen (boot, or lost for
+ * BEACON_TIMEOUT_MS) to seen, wake the PC WAKE_PRESS_COUNT times,
+ * WAKE_PRESS_GAP_MS apart, to dismiss the lock-screen curtain.  Each wake is a
+ * 1-pixel mouse nudge and back (fw 1.6.0+; types nothing), falling back to an
+ * Up-arrow press if the mouse interface isn't up.  One wake per run,
+ * rescheduling itself, so the system workqueue isn't blocked for the whole
+ * burst and it stays serialised with lock_work. */
+static void send_mouse_nudge(void);   /* forward declaration */
+
+#define WAKE_PRESS_COUNT   5
+#define WAKE_PRESS_GAP_MS  250
+
+static atomic_t beacon_present = ATOMIC_INIT(0);
+static atomic_t wake_presses_left = ATOMIC_INIT(0);
+
+static void wake_fn(struct k_work *w);
+K_WORK_DELAYABLE_DEFINE(wake_work, wake_fn);
+
+static void wake_fn(struct k_work *w)
+{
+	ARG_UNUSED(w);
+	if (!hid_ready || !atomic_get(&beacon_present)) {
+		atomic_set(&wake_presses_left, 0);   /* gone again: stop the burst */
+		return;
+	}
+	if (mouse_ready) {
+		send_mouse_nudge();
+	} else {
+		send_key(0, HID_KEY_UP);
+	}
+	if (atomic_dec(&wake_presses_left) > 1) {
+		k_work_schedule(&wake_work, K_MSEC(WAKE_PRESS_GAP_MS));
+	}
+}
+
+static void wake_burst_start(void)
+{
+	atomic_set(&wake_presses_left, WAKE_PRESS_COUNT);
+	k_work_reschedule(&wake_work, K_NO_WAIT);
+}
+
+/* ---- Lock grace (left GREEN by signal strength) ------------------------ */
+
+static void lock_grace_fn(struct k_work *w)
+{
+	ARG_UNUSED(w);
+	if (!atomic_cas(&lock_pending, 1, 0)) {
+		return;   /* came back to GREEN (or already locked) meanwhile */
+	}
+	LOG_INF("Lock grace expired — locking computer");
+	k_work_submit(&lock_work);
+	/* From now on only a NEWER counter counts (see beacon_lost_fn). */
+	beacon_ctr_floor = beacon_ctr_last;
+}
+
+K_WORK_DELAYABLE_DEFINE(lock_grace_work, lock_grace_fn);
 
 /* ---- Beacon lost timeout ----------------------------------------------- */
 
 static void beacon_lost_fn(struct k_work *w)
 {
 	ARG_UNUSED(w);
+	atomic_set(&beacon_present, 0);
+	atomic_set(&lock_pending, 0);              /* locking now: no grace left */
+	(void)k_work_cancel_delayable(&lock_grace_work);
 	rssi_reset();
 	atomic_set(&current_state, STATE_BLUE);
 	LOG_INF("Beacon lost — locking computer");
@@ -653,6 +809,12 @@ static void scan_recv(const struct bt_le_scan_recv_info *info,
 	/* Record that the configured beacon is present (gates config writes). */
 	last_beacon_seen_ms = k_uptime_get();
 
+	/* Not seen -> seen: wake the PC with an Up-arrow burst. */
+	if (atomic_cas(&beacon_present, 0, 1)) {
+		LOG_INF("Phone seen — sending wake burst");
+		wake_burst_start();
+	}
+
 	int8_t avg = rssi_avg_update(info->rssi);
 	beacon_state_t prev_state = (beacon_state_t)atomic_get(&current_state);
 	beacon_state_t new_state;
@@ -679,12 +841,16 @@ static void scan_recv(const struct bt_le_scan_recv_info *info,
 
 	atomic_set(&current_state, new_state);
 
-	/* Lock whenever the phone leaves the close (GREEN) zone — whether it steps
-	 * back to RED or drops straight to BLUE. */
+	/* Leaving the close (GREEN) zone — stepping back to RED or dropping
+	 * straight to BLUE — starts the lock grace: the LED warns, and the PC locks
+	 * LOCK_GRACE_MS later unless the phone is back in GREEN by then. */
 	if (prev_state == STATE_GREEN && new_state != STATE_GREEN) {
-		LOG_INF("Left GREEN (state=%d) — locking computer", new_state);
-		k_work_submit(&lock_work);
-		beacon_ctr_floor = beacon_ctr_last;   /* see beacon_lost_fn */
+		LOG_INF("Left GREEN (state=%d) — lock in %d ms", new_state, LOCK_GRACE_MS);
+		atomic_set(&lock_pending, 1);
+		k_work_reschedule(&lock_grace_work, K_MSEC(LOCK_GRACE_MS));
+	} else if (new_state == STATE_GREEN && atomic_cas(&lock_pending, 1, 0)) {
+		LOG_INF("Back in GREEN — lock cancelled");
+		(void)k_work_cancel_delayable(&lock_grace_work);
 	}
 
 	k_work_reschedule(&beacon_lost_work, K_MSEC(BEACON_TIMEOUT_MS));
@@ -1060,6 +1226,239 @@ static ssize_t write_username2(struct bt_conn *conn,
 				  "Username2");
 }
 
+static ssize_t write_password3(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			       const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(attr);
+	ARG_UNUSED(flags);
+	return write_optional_str(buf, len, offset, SEAL_ID_PASSWORD3, password3_str,
+				  "Password3");
+}
+
+static ssize_t write_username3(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			       const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(attr);
+	ARG_UNUSED(flags);
+	return write_optional_str(buf, len, offset, SEAL_ID_USERNAME3, username3_str,
+				  "Username3");
+}
+
+static ssize_t write_password4(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			       const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(attr);
+	ARG_UNUSED(flags);
+	return write_optional_str(buf, len, offset, SEAL_ID_PASSWORD4, password4_str,
+				  "Password4");
+}
+
+static ssize_t write_username4(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			       const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(attr);
+	ARG_UNUSED(flags);
+	return write_optional_str(buf, len, offset, SEAL_ID_USERNAME4, username4_str,
+				  "Username4");
+}
+
+/* TOTP secret: raw key bytes (the app decodes the site's base32), sealed and
+ * gated like the passwords, RAM only.  Empty = clear. */
+static ssize_t write_totp_key(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			      const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(attr);
+	ARG_UNUSED(flags);
+
+	if (!config_mode || !button_held) {
+		LOG_WRN("TOTP key write rejected: window closed or button not held");
+		return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
+	}
+	if (offset != 0) {
+		return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+	}
+
+	uint8_t pt[TOTP_KEY_MAX_LEN];
+	ssize_t n = open_secret(SEAL_ID_TOTP_KEY, buf, len, pt, sizeof(pt));
+
+	if (n < 0) {
+		return n;
+	}
+	memcpy(totp_key, pt, (size_t)n);
+	totp_key_len = (size_t)n;
+	memset(pt, 0, sizeof(pt));
+	LOG_INF("TOTP key write accepted (%d bytes)", (int)n);
+	return len;
+}
+
+/* Wall clock for TOTP (4 bytes LE Unix seconds).  Not secret, so not sealed,
+ * but gated like the thresholds: a wrong clock only makes codes fail. */
+static ssize_t write_time(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			  const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(attr);
+	ARG_UNUSED(flags);
+
+	if (!config_mode || !button_held) {
+		return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
+	}
+	if (offset != 0) {
+		return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+	}
+	if (len != sizeof(uint32_t)) {
+		return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+	}
+	const uint8_t *p = buf;
+
+	time_unix_base = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+			 ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+	time_uptime_base_ms = k_uptime_get();
+	LOG_INF("Clock set (%u)", (unsigned)time_unix_base);
+	return len;
+}
+
+/* Current Unix time, or 0 if the phone never sent it. */
+static uint64_t unix_now(void)
+{
+	if (time_unix_base == 0) {
+		return 0;
+	}
+	return (uint64_t)time_unix_base +
+	       (uint64_t)((k_uptime_get() - time_uptime_base_ms) / 1000);
+}
+
+/* ---- Calibration (app-driven, config window) ---------------------------- */
+/* The app writes 0x01 (button held) while connected; the dongle then scans the
+ * phone's beacon for CAL_MS (scanning works alongside a connection — it's only
+ * connectable ADVERTISING that can't run with a scan) and averages the RSSI of
+ * beacons that verify with our key.  The app polls the read and turns the
+ * average into the green threshold. */
+enum cal_status {
+	CAL_IDLE = 0,
+	CAL_RUNNING = 1,
+	CAL_DONE = 2,
+	CAL_FAILED = 3,
+};
+
+static atomic_t cal_status = ATOMIC_INIT(CAL_IDLE);
+static volatile int32_t cal_sum;
+static volatile uint16_t cal_n;
+static volatile int8_t cal_avg;
+static volatile bool cal_scanning;
+
+/* BT RX context.  Only beacons that verify with our key count; freshness
+ * doesn't matter here (the owner is holding the button). */
+static void cal_found(const bt_addr_le_t *addr, int8_t rssi, uint8_t adv_type,
+		      struct net_buf_simple *buf)
+{
+	ARG_UNUSED(addr);
+	ARG_UNUSED(adv_type);
+	struct beacon_parse_ctx ctx = {0};
+
+	bt_data_parse(buf, ad_beacon_cb, &ctx);
+	if (ctx.valid && cal_n < UINT16_MAX) {
+		cal_sum += rssi;
+		cal_n++;
+	}
+}
+
+static void cal_stop_fn(struct k_work *w)
+{
+	ARG_UNUSED(w);
+	if (cal_scanning) {
+		(void)bt_le_scan_stop();
+		cal_scanning = false;
+	}
+	if (cal_n > 0) {
+		cal_avg = (int8_t)(cal_sum / (int32_t)cal_n);
+		atomic_set(&cal_status, CAL_DONE);
+		LOG_INF("Calibration: avg %d dBm over %u beacons", cal_avg, cal_n);
+	} else {
+		atomic_set(&cal_status, CAL_FAILED);
+		LOG_WRN("Calibration: no beacon heard");
+	}
+}
+
+K_WORK_DELAYABLE_DEFINE(cal_stop_work, cal_stop_fn);
+
+static void cal_start_fn(struct k_work *w)
+{
+	ARG_UNUSED(w);
+	cal_sum = 0;
+	cal_n = 0;
+	int err = bt_le_scan_start(BT_LE_SCAN_PASSIVE, cal_found);
+
+	if (err && err != -EALREADY) {
+		LOG_WRN("Calibration scan failed (%d)", err);
+		atomic_set(&cal_status, CAL_FAILED);
+		return;
+	}
+	cal_scanning = true;
+	k_work_schedule(&cal_stop_work, K_MSEC(CAL_MS));
+}
+
+K_WORK_DEFINE(cal_start_work, cal_start_fn);
+
+/* Config window closing: make sure a calibration scan isn't left running
+ * (normal mode starts its own scan). */
+static void cal_abort(void)
+{
+	(void)k_work_cancel_delayable(&cal_stop_work);
+	if (cal_scanning) {
+		(void)bt_le_scan_stop();
+		cal_scanning = false;
+	}
+	if (atomic_get(&cal_status) == CAL_RUNNING) {
+		atomic_set(&cal_status, CAL_FAILED);
+	}
+}
+
+static ssize_t write_cal(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			 const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(attr);
+	ARG_UNUSED(flags);
+
+	if (!config_mode || !button_held) {
+		LOG_WRN("Calibrate rejected: window closed or button not held");
+		return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
+	}
+	if (offset != 0) {
+		return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+	}
+	if (len != 1 || *(const uint8_t *)buf != 0x01 || !beacon_key_set) {
+		return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);   /* need the key first */
+	}
+	if (!atomic_cas(&cal_status, CAL_IDLE, CAL_RUNNING) &&
+	    !atomic_cas(&cal_status, CAL_DONE, CAL_RUNNING) &&
+	    !atomic_cas(&cal_status, CAL_FAILED, CAL_RUNNING)) {
+		return len;   /* already running */
+	}
+	/* Scan start is an HCI command: not from the BT RX thread. */
+	k_work_submit(&cal_start_work);
+	return len;
+}
+
+static ssize_t read_cal(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			void *buf, uint16_t len, uint16_t offset)
+{
+	uint16_t n = cal_n;
+	uint8_t v[3] = {
+		(uint8_t)atomic_get(&cal_status),
+		(uint8_t)cal_avg,
+		(uint8_t)(n > 255 ? 255 : n),
+	};
+
+	return bt_gatt_attr_read(conn, attr, buf, len, offset, v, sizeof(v));
+}
+
 /* Pair with a phone: its 16-byte rolling-beacon key.  Same physical gate as
  * every other write.  The app only sends it when the key-ID read shows the
  * dongle doesn't already hold this phone's key. */
@@ -1290,6 +1689,22 @@ BT_GATT_SERVICE_DEFINE(cfg_svc,
 			       BT_GATT_CHRC_READ,
 			       BT_GATT_PERM_READ,
 			       read_identity, NULL, NULL),
+	BT_GATT_CHARACTERISTIC(&cfg_pw3_uuid.uuid, BT_GATT_CHRC_WRITE, BT_GATT_PERM_WRITE,
+			       NULL, write_password3, NULL),
+	BT_GATT_CHARACTERISTIC(&cfg_user3_uuid.uuid, BT_GATT_CHRC_WRITE, BT_GATT_PERM_WRITE,
+			       NULL, write_username3, NULL),
+	BT_GATT_CHARACTERISTIC(&cfg_pw4_uuid.uuid, BT_GATT_CHRC_WRITE, BT_GATT_PERM_WRITE,
+			       NULL, write_password4, NULL),
+	BT_GATT_CHARACTERISTIC(&cfg_user4_uuid.uuid, BT_GATT_CHRC_WRITE, BT_GATT_PERM_WRITE,
+			       NULL, write_username4, NULL),
+	BT_GATT_CHARACTERISTIC(&cfg_totp_uuid.uuid, BT_GATT_CHRC_WRITE, BT_GATT_PERM_WRITE,
+			       NULL, write_totp_key, NULL),
+	BT_GATT_CHARACTERISTIC(&cfg_cal_uuid.uuid,
+			       BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE,
+			       BT_GATT_PERM_READ | BT_GATT_PERM_WRITE,
+			       read_cal, write_cal, NULL),
+	BT_GATT_CHARACTERISTIC(&cfg_time_uuid.uuid, BT_GATT_CHRC_WRITE, BT_GATT_PERM_WRITE,
+			       NULL, write_time, NULL),
 );
 
 /* ---- Connectable advertising ------------------------------------------- */
@@ -1432,6 +1847,49 @@ BT_CONN_CB_DEFINE(conn_callbacks) = {
 
 /* ---- Button (input subsystem, INPUT_KEY_0 = SW1) ----------------------- */
 
+/* Tap gesture: TAP_GAP_MS after the last short press, act on the tap count.
+ * type_which: 1 = password 1, 2 = slot 2, 3 = slot 3, 4 = slot 4, 5 = TOTP. */
+#define TYPE_TOTP 5
+static atomic_t tap_count;
+
+static void tap_done_fn(struct k_work *w)
+{
+	ARG_UNUSED(w);
+	atomic_val_t n = atomic_set(&tap_count, 0);
+
+	if ((beacon_state_t)atomic_get(&current_state) != STATE_GREEN) {
+		return;
+	}
+	switch (n) {
+	case 1:
+		atomic_set(&type_which, 1);
+		break;
+	case 2:
+		if (totp_key_len == 0 || unix_now() == 0) {
+			return;
+		}
+		atomic_set(&type_which, TYPE_TOTP);
+		break;
+	case 3:
+		if (password3_str[0] == '\0') {
+			return;
+		}
+		atomic_set(&type_which, 3);
+		break;
+	case 4:
+		if (password4_str[0] == '\0') {
+			return;
+		}
+		atomic_set(&type_which, 4);
+		break;
+	default:
+		return;   /* 5+ taps: nothing */
+	}
+	k_sem_give(&type_trigger);
+}
+
+K_WORK_DELAYABLE_DEFINE(tap_done_work, tap_done_fn);
+
 static void button_cb(struct input_event *evt, void *user_data)
 {
 	ARG_UNUSED(user_data);
@@ -1457,27 +1915,34 @@ static void button_cb(struct input_event *evt, void *user_data)
 	static int64_t down_ms;
 
 	if (pressed) {
-		/* press: arm 5-second hold timer */
+		/* press: arm 5-second hold timer; hold off the tap gesture (this
+		 * press may be the next tap of it) */
 		down_ms = k_uptime_get();
 		rssi_hold_fired = false;
+		(void)k_work_cancel_delayable(&tap_done_work);
 		k_work_reschedule(&status_report_work, K_SECONDS(5));
 	} else {
-		/* release: cancel hold timer; the press length picks the password
-		 * (see MEDIUM_PRESS_MS / LONG_PRESS_MS) */
+		/* release: cancel hold timer; the press length picks what happens
+		 * (see MEDIUM_PRESS_MS / LONG_PRESS_MS / TAP_GAP_MS) */
 		k_work_cancel_delayable(&status_report_work);
 		int64_t held = k_uptime_get() - down_ms;
 
 		if (rssi_hold_fired || held >= LONG_PRESS_MS ||
 		    (beacon_state_t)atomic_get(&current_state) != STATE_GREEN) {
+			atomic_set(&tap_count, 0);
 			return;
 		}
 		if (held < MEDIUM_PRESS_MS) {
-			atomic_set(&type_which, 1);
-		} else if (password2_str[0] != '\0') {
-			atomic_set(&type_which, 2);
-		} else {
+			/* a tap: count it, act once no further tap follows */
+			atomic_inc(&tap_count);
+			k_work_reschedule(&tap_done_work, K_MSEC(TAP_GAP_MS));
 			return;
 		}
+		/* medium press: slot 2, only on its own (not after taps) */
+		if (atomic_set(&tap_count, 0) != 0 || password2_str[0] == '\0') {
+			return;
+		}
+		atomic_set(&type_which, 2);
 		k_sem_give(&type_trigger);
 	}
 }
@@ -1554,6 +2019,17 @@ static struct hid_device_ops kb_ops = {
 	.output_report = kb_output_report,
 };
 
+static void mouse_iface_ready(const struct device *dev, const bool ready)
+{
+	ARG_UNUSED(dev);
+	mouse_ready = ready;
+}
+
+static struct hid_device_ops mouse_ops = {
+	.iface_ready = mouse_iface_ready,
+	.get_report  = kb_get_report,   /* required; returns nothing */
+};
+
 /* ---- USB message callback ---------------------------------------------- */
 
 static void usb_msg_cb(struct usbd_context *const usbd_ctx,
@@ -1591,7 +2067,31 @@ static void send_key(uint8_t modifier, uint8_t keycode)
 	k_msleep(10);
 }
 
+/* ---- HID mouse nudge --------------------------------------------------- */
+
+/* Move the pointer 1 px right then back: wakes the PC / lifts the lock-screen
+ * curtain without a keystroke.  Callers: system workqueue, typing thread. */
+static void send_mouse_nudge(void)
+{
+	static const int8_t steps[] = { 1, -1 };
+
+	wdt_feed_now();
+	for (size_t i = 0; i < ARRAY_SIZE(steps); i++) {
+		memset(mouse_report, 0, MOUSE_REPORT_COUNT);
+		mouse_report[1] = (uint8_t)steps[i];   /* X */
+		(void)hid_device_submit_report(mouse_dev, MOUSE_REPORT_COUNT, mouse_report);
+		k_msleep(10);
+	}
+}
+
 /* ---- Password typing thread -------------------------------------------- */
+
+/* Delay after the wake nudge before typing starts.  Longer when unlocking from
+ * a Win+L lock / sleep (the Windows sign-in screen is slow to accept input);
+ * shorter for a web login prompt on an already-awake PC.  Chosen per type by
+ * last_was_lock, so you get both without a setting. */
+#define WAKE_TO_TYPE_LOCKED_MS  1000
+#define WAKE_TO_TYPE_AWAKE_MS   500
 
 /* Type a stored credential verbatim (unlike type_string, '\n' isn't ENTER). */
 static void type_secret(const char *s)
@@ -1619,17 +2119,52 @@ static void type_thread_fn(void *a, void *b, void *c)
 			continue;
 		}
 
-		/* send up-arrow to wake Windows */
-		send_key(0, HID_KEY_UP);
-		k_msleep(500);
+		/* Wake Windows first: a mouse nudge types nothing into the focused
+		 * field (fall back to Up arrow if the mouse interface isn't up). */
+		bool from_lock = atomic_get(&last_was_lock);
 
-		bool second = (atomic_get(&type_which) == 2);
-		const char *pw = second ? password2_str : password_str;
+		if (mouse_ready) {
+			send_mouse_nudge();
+		} else {
+			send_key(0, HID_KEY_UP);
+		}
+		/* Unlocking from a lock/sleep needs longer to settle than a prompt on
+		 * an already-awake PC; see last_was_lock. */
+		k_msleep(from_lock ? WAKE_TO_TYPE_LOCKED_MS : WAKE_TO_TYPE_AWAKE_MS);
+		atomic_set(&last_was_lock, 0);   /* typing now → the PC is awake */
 
-		LOG_INF("Typing password %d", second ? 2 : 1);
+		int which = (int)atomic_get(&type_which);
+
+		if (which == TYPE_TOTP) {
+			char code[TOTP_DIGITS + 1];
+			uint64_t now = unix_now();
+
+			if (now == 0 || totp_key_len == 0) {
+				continue;
+			}
+			snprintf(code, sizeof(code), "%0*u", TOTP_DIGITS,
+				 (unsigned)totp(totp_key, totp_key_len, now, TOTP_DIGITS));
+			LOG_INF("Typing TOTP code");
+			type_secret(code);
+			memset(code, 0, sizeof(code));
+			send_key(0, HID_KEY_ENTER);
+			continue;
+		}
+
+		const char *user = NULL;
+		const char *pw = password_str;
+
+		switch (which) {
+		case 2: user = username2_str; pw = password2_str; break;
+		case 3: user = username3_str; pw = password3_str; break;
+		case 4: user = username4_str; pw = password4_str; break;
+		default: break;
+		}
+
+		LOG_INF("Typing password %d", which);
 		/* Login form: username, TAB to the password field, password. */
-		if (second && username2_str[0] != '\0') {
-			type_secret(username2_str);
+		if (user != NULL && user[0] != '\0') {
+			type_secret(user);
 			send_key(0, HID_KEY_TAB);
 			k_msleep(100);   /* let the form move focus */
 		}
@@ -1639,7 +2174,7 @@ static void type_thread_fn(void *a, void *b, void *c)
 }
 
 /* NOLINTNEXTLINE(bugprone-branch-clone,misc-misplaced-const): Zephyr macro internals */
-K_THREAD_DEFINE(type_tid, 1024, type_thread_fn, NULL, NULL, NULL, 7, 0, 0);
+K_THREAD_DEFINE(type_tid, 2048, type_thread_fn, NULL, NULL, NULL, 7, 0, 0);
 
 /* ---- Fatal error indicator --------------------------------------------- */
 /* Halts and blinks the RED LED a fixed number of times, forever, so a boot
@@ -1777,6 +2312,7 @@ static void ble_init_thread_fn(void *a, void *b, void *c)
 
 	config_mode = false;
 	dfu_armed = false;
+	cal_abort();
 	session_keypair_destroy();
 	if (ble_adv_running) {
 		bt_le_adv_stop();
@@ -1955,12 +2491,30 @@ static void type_full_status(void)
 		type_string(line);
 		mask_secret(password2_str, masked, sizeof(masked));
 		snprintf(line, sizeof(line), "password2=%s\n", masked);
+		type_string(line);
+		snprintf(line, sizeof(line), "username3=%s\n",
+			 username3_str[0] ? username3_str : "(not set)");
+		type_string(line);
+		mask_secret(password3_str, masked, sizeof(masked));
+		snprintf(line, sizeof(line), "password3=%s\n", masked);
+		type_string(line);
+		snprintf(line, sizeof(line), "username4=%s\n",
+			 username4_str[0] ? username4_str : "(not set)");
+		type_string(line);
+		mask_secret(password4_str, masked, sizeof(masked));
+		snprintf(line, sizeof(line), "password4=%s\n", masked);
 	} else {
 		snprintf(line, sizeof(line), "password=(hidden: phone not in range)\n");
 	}
 	type_string(line);
-	snprintf(line, sizeof(line), "green=%d blue=%d state=%s seen_ago=%lld\n",
-		 rssi_green_threshold, rssi_blue_threshold, stn, (long long)since);
+	/* TOTP: never the secret or a code, just whether it's usable.  clock= is
+	 * the dongle's Unix time (from the phone at pairing), to spot drift. */
+	snprintf(line, sizeof(line), "totp=%s clock=%llu\n",
+		 totp_key_len ? "set" : "(not set)", (unsigned long long)unix_now());
+	type_string(line);
+	snprintf(line, sizeof(line), "green=%d blue=%d state=%s%s seen_ago=%lld\n",
+		 rssi_green_threshold, rssi_blue_threshold, stn,
+		 atomic_get(&lock_pending) ? "(locking)" : "", (long long)since);
 	type_string(line);
 	/* "averaged_" so it isn't mistaken for a setting.  Once the beacon has
 	 * timed out the last average is stale, so say "gone" instead. */
@@ -1992,12 +2546,21 @@ int main(void)
 
 	/* HID + USB come up first and alone, so enumeration isn't starved by the
 	 * radio/flash bring-up (which runs later in ble_init_thread_fn). */
-	hid_dev = DEVICE_DT_GET_ONE(zephyr_hid_device);
+	hid_dev = DEVICE_DT_GET(DT_NODELABEL(hid_dev_0));
+	mouse_dev = DEVICE_DT_GET(DT_NODELABEL(hid_dev_1));
 	if (hid_dev && device_is_ready(hid_dev)) {
 		ret = hid_device_register(hid_dev, hid_report_desc,
 					  sizeof(hid_report_desc), &kb_ops);
 		if (ret) {
 			LOG_ERR("HID register failed (%d)", ret);
+		}
+		/* The mouse is optional: without it the wake falls back to Up. */
+		if (device_is_ready(mouse_dev)) {
+			ret = hid_device_register(mouse_dev, mouse_report_desc,
+						  sizeof(mouse_report_desc), &mouse_ops);
+			if (ret) {
+				LOG_ERR("HID mouse register failed (%d)", ret);
+			}
 		}
 
 		struct usbd_context *sample_usbd =

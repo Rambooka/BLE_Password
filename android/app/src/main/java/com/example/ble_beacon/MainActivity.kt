@@ -99,6 +99,14 @@ class MainActivity : FragmentActivity() {
                 var password2 by remember { mutableStateOf("") }
                 var password2Visible by remember { mutableStateOf(false) }
                 var clearLogin2 by remember { mutableStateOf(false) }
+                // fw 1.6.0+: slots 3/4 (3/4 taps), TOTP secret (2 taps), calibration.
+                var username3 by remember { mutableStateOf("") }
+                var password3 by remember { mutableStateOf("") }
+                var username4 by remember { mutableStateOf("") }
+                var password4 by remember { mutableStateOf("") }
+                var totpSecret by remember { mutableStateOf("") }
+                var showMore by remember { mutableStateOf(false) }
+                var calibrate by remember { mutableStateOf(false) }
                 // Password keyboard: no suggestions / learning of what's typed.
                 val secretKeyboard = KeyboardOptions(
                     autoCorrectEnabled = false,
@@ -156,6 +164,7 @@ class MainActivity : FragmentActivity() {
                     BeaconService.start(context)
                     sending = true
                     status = "Sending…"
+                    var greenSent = green
                     ConfigClient(
                         context,
                         onUnknownIdentity = { fp, decide -> unknownDongle = fp to decide },
@@ -164,17 +173,27 @@ class MainActivity : FragmentActivity() {
                         if (done) {
                             sending = false
                             if (success) {
-                                Config.save(context, green, blue)
+                                Config.save(context, greenSent, blue)
+                                greenText = greenSent.toString()
+                                calibrate = false
                                 // Credentials are saved (biometric-sealed) on the phone,
                                 // so clear the input fields now that they've been sent.
                                 password = ""
                                 username2 = ""
                                 password2 = ""
+                                username3 = ""
+                                password3 = ""
+                                username4 = ""
+                                password4 = ""
+                                totpSecret = ""
                                 clearLogin2 = false
                             }
                         }
-                    }.send(creds.password, creds.username2, creds.password2,
-                        clearLogin2 = false, green, blue)
+                    }.send(
+                        creds, clearOptional = clearLogin2, green, blue,
+                        calibrate = calibrate,
+                        onCalibrated = { g -> greenSent = g },
+                    )
                 }
 
                 fun saveAndSend() {
@@ -194,6 +213,13 @@ class MainActivity : FragmentActivity() {
                             status = "Password 2 too long (max ${Config.PASSWORD_MAX_LEN})."
                         username2.length > Config.PASSWORD_MAX_LEN ->
                             status = "Username 2 too long (max ${Config.PASSWORD_MAX_LEN})."
+                        listOf(username3, password3, username4, password4)
+                            .any { it.length > Config.PASSWORD_MAX_LEN } ->
+                            status = "Slot 3/4 entries are limited to ${Config.PASSWORD_MAX_LEN} characters."
+                        totpSecret.isNotBlank() &&
+                            (Totp.decodeBase32(totpSecret)?.size ?: 0).let { it == 0 || it > Totp.KEY_MAX_LEN } ->
+                            status = "The 2FA secret isn't valid base32 (the letters/digits code " +
+                                "the site shows under the QR code)."
                         green == null || green !in -120..0 ->
                             status = "Green threshold must be an integer dBm (-120…0)."
                         blue == null || blue !in -120..0 ->
@@ -204,10 +230,16 @@ class MainActivity : FragmentActivity() {
                         password.isNotEmpty() -> {
                             // New / changed credentials: seal them behind the fingerprint,
                             // then send. Typing the password replaces the whole saved set.
+                            val keep = !clearLogin2
                             val creds = CredentialStore.Creds(
                                 password = password,
-                                username2 = if (clearLogin2) "" else username2,
-                                password2 = if (clearLogin2) "" else password2,
+                                username2 = if (keep) username2 else "",
+                                password2 = if (keep) password2 else "",
+                                username3 = if (keep) username3 else "",
+                                password3 = if (keep) password3 else "",
+                                username4 = if (keep) username4 else "",
+                                password4 = if (keep) password4 else "",
+                                totpSecret = if (keep) totpSecret.trim() else "",
                             )
                             sending = true
                             status = "Confirm your fingerprint to save…"
@@ -397,7 +429,7 @@ class MainActivity : FragmentActivity() {
                         OutlinedTextField(
                             value = password,
                             onValueChange = { password = it },
-                            label = { Text("Password (short press)") },
+                            label = { Text("Password (1 tap)") },
                             singleLine = true,
                             keyboardOptions = secretKeyboard,
                             visualTransformation = if (passwordVisible)
@@ -461,7 +493,61 @@ class MainActivity : FragmentActivity() {
                                 .clickable { clearLogin2 = !clearLogin2 }
                         ) {
                             Checkbox(checked = clearLogin2, onCheckedChange = { clearLogin2 = it })
-                            Text("Remove Username 2 + Password 2 from the dongle")
+                            Text("Remove logins 2–4 and the 2FA code from the dongle")
+                        }
+
+                        TextButton(onClick = { showMore = !showMore }) {
+                            Text(if (showMore) "Hide logins 3–4 and 2FA" else "More: logins 3–4 and 2FA code…")
+                        }
+                        if (showMore) {
+                            Text(
+                                text = "Tap the dongle button: 1 tap = Password, 2 taps = 2FA code, " +
+                                    "3 taps = Login 3, 4 taps = Login 4. Like Password, these are " +
+                                    "only saved when you also type the Password above.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)
+                            )
+                            OutlinedTextField(
+                                value = totpSecret,
+                                onValueChange = { totpSecret = it },
+                                label = { Text("2FA secret, base32 (2 taps types the code)") },
+                                singleLine = true,
+                                enabled = !clearLogin2,
+                                keyboardOptions = secretKeyboard,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            for ((labelN, fields) in listOf(
+                                3 to (username3 to password3),
+                                4 to (username4 to password4),
+                            )) {
+                                OutlinedTextField(
+                                    value = fields.first,
+                                    onValueChange = { if (labelN == 3) username3 = it else username4 = it },
+                                    label = { Text("Username $labelN (optional, typed + TAB)") },
+                                    singleLine = true,
+                                    enabled = !clearLogin2,
+                                    keyboardOptions = KeyboardOptions(
+                                        autoCorrectEnabled = false,
+                                        keyboardType = KeyboardType.Ascii,
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = fields.second,
+                                    onValueChange = { if (labelN == 3) password3 = it else password4 = it },
+                                    label = { Text("Password $labelN ($labelN taps)") },
+                                    singleLine = true,
+                                    enabled = !clearLogin2,
+                                    keyboardOptions = secretKeyboard,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Spacer(Modifier.height(8.dp))
+                            }
                         }
 
                         Spacer(Modifier.height(12.dp))
@@ -504,6 +590,26 @@ class MainActivity : FragmentActivity() {
                                 .fillMaxWidth()
                                 .padding(top = 4.dp)
                         )
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { calibrate = !calibrate }
+                        ) {
+                            Checkbox(checked = calibrate, onCheckedChange = { calibrate = it })
+                            Text("Calibrate Green from where the phone is now")
+                        }
+                        if (calibrate) {
+                            Text(
+                                text = "Put the phone where it usually sits at your desk. While " +
+                                    "sending, the dongle measures this phone's beacon for ~4 s and " +
+                                    "sets Green to ${Config.CAL_MARGIN_DB} dB below it.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
 
                         Spacer(Modifier.height(20.dp))
 

@@ -47,6 +47,11 @@ class ConfigSession private constructor(
         const val ID_PASSWORD2 = 0x08
         const val ID_USERNAME2 = 0x09
         const val ID_BEACON_KEY = 0x0A
+        const val ID_PASSWORD3 = 0x0E
+        const val ID_USERNAME3 = 0x0F
+        const val ID_PASSWORD4 = 0x10
+        const val ID_USERNAME4 = 0x11
+        const val ID_TOTP_KEY = 0x12
 
         /**
          * Make the phone's ephemeral key pair, run ECDH against both the dongle's

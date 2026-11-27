@@ -102,42 +102,66 @@ class ConfigClient(
         }
     }
 
+    // Calibration (fw 1.6.0+): set by send(calibrate = true).
+    private var blueForCal = 0
+    private var onCalibrated: ((Int) -> Unit)? = null
+    private var calPolls = 0
+    private var calNote = ""
+
     /**
      * Push the credentials (held on the phone, biometric-sealed; see
      * CredentialStore) and thresholds to the dongle, which keeps them in RAM only
-     * and so needs them again after every power-cycle. An empty [username2] /
-     * [password2] simply isn't written, leaving the (blank-at-boot) dongle with
-     * none; [clearLogin2] additionally sends explicit empty writes to clear them.
+     * and so needs them again after every power-cycle. Empty optional fields
+     * (logins 2–4, TOTP) simply aren't written, leaving the (blank-at-boot)
+     * dongle with none; [clearOptional] instead sends explicit empty writes to
+     * clear them all.
+     *
+     * [calibrate]: before the thresholds, have the dongle measure this phone's
+     * beacon where it sits now and set Green from that ([onCalibrated] gets
+     * the new value; on failure the given [green] is kept).
      */
     fun send(
-        password: String, username2: String, password2: String, clearLogin2: Boolean,
+        creds: CredentialStore.Creds, clearOptional: Boolean,
         green: Int, blue: Int,
+        calibrate: Boolean = false, onCalibrated: ((Int) -> Unit)? = null,
     ) {
         dfuBoard = null
         writeQueue.clear()
-        if (password.isNotEmpty()) {
-            writeQueue.add(
-                WriteItem(Config.PASSWORD_UUID, password.toByteArray(Charsets.UTF_8),
-                    sealId = ConfigSession.ID_PASSWORD)
-            )
+        fun secret(uuid: UUID, id: Int, s: String) {
+            if (s.isNotEmpty()) writeQueue.add(WriteItem(uuid, s.toByteArray(Charsets.UTF_8), sealId = id))
         }
-        if (clearLogin2) {
-            writeQueue.add(WriteItem(Config.PASSWORD2_UUID, ByteArray(0), sealId = ConfigSession.ID_PASSWORD2))
-            writeQueue.add(WriteItem(Config.USERNAME2_UUID, ByteArray(0), sealId = ConfigSession.ID_USERNAME2))
+        fun clear(uuid: UUID, id: Int) = writeQueue.add(WriteItem(uuid, ByteArray(0), sealId = id))
+
+        // Calibration goes first: after the session + beacon key (added in front
+        // of it later), before anything else, so the thresholds can use it.
+        if (calibrate) {
+            this.blueForCal = blue
+            this.onCalibrated = onCalibrated
+            writeQueue.add(WriteItem(Config.CALIBRATE_UUID, byteArrayOf(0x01)))
+        }
+        secret(Config.PASSWORD_UUID, ConfigSession.ID_PASSWORD, creds.password)
+        if (clearOptional) {
+            clear(Config.PASSWORD2_UUID, ConfigSession.ID_PASSWORD2)
+            clear(Config.USERNAME2_UUID, ConfigSession.ID_USERNAME2)
+            clear(Config.PASSWORD3_UUID, ConfigSession.ID_PASSWORD3)
+            clear(Config.USERNAME3_UUID, ConfigSession.ID_USERNAME3)
+            clear(Config.PASSWORD4_UUID, ConfigSession.ID_PASSWORD4)
+            clear(Config.USERNAME4_UUID, ConfigSession.ID_USERNAME4)
+            clear(Config.TOTP_KEY_UUID, ConfigSession.ID_TOTP_KEY)
         } else {
-            if (password2.isNotEmpty()) {
-                writeQueue.add(
-                    WriteItem(Config.PASSWORD2_UUID, password2.toByteArray(Charsets.UTF_8),
-                        sealId = ConfigSession.ID_PASSWORD2)
-                )
-            }
-            if (username2.isNotEmpty()) {
-                writeQueue.add(
-                    WriteItem(Config.USERNAME2_UUID, username2.toByteArray(Charsets.UTF_8),
-                        sealId = ConfigSession.ID_USERNAME2)
-                )
+            secret(Config.PASSWORD2_UUID, ConfigSession.ID_PASSWORD2, creds.password2)
+            secret(Config.USERNAME2_UUID, ConfigSession.ID_USERNAME2, creds.username2)
+            secret(Config.PASSWORD3_UUID, ConfigSession.ID_PASSWORD3, creds.password3)
+            secret(Config.USERNAME3_UUID, ConfigSession.ID_USERNAME3, creds.username3)
+            secret(Config.PASSWORD4_UUID, ConfigSession.ID_PASSWORD4, creds.password4)
+            secret(Config.USERNAME4_UUID, ConfigSession.ID_USERNAME4, creds.username4)
+            Totp.decodeBase32(creds.totpSecret)?.let {
+                writeQueue.add(WriteItem(Config.TOTP_KEY_UUID, it, sealId = ConfigSession.ID_TOTP_KEY))
             }
         }
+        // The dongle's clock for TOTP (it has no clock of its own).
+        val now = System.currentTimeMillis() / 1000
+        writeQueue.add(WriteItem(Config.TIME_UUID, ByteArray(4) { i -> (now shr (8 * i)).toByte() }))
         writeQueue.add(WriteItem(Config.GREEN_THRESHOLD_UUID, byteArrayOf(green.toByte())))
         writeQueue.add(WriteItem(Config.BLUE_THRESHOLD_UUID, byteArrayOf(blue.toByte())))
         beginScan()
@@ -179,7 +203,8 @@ class ConfigClient(
             .build()
         scanner?.startScan(null, settings, scanCallback)
         main.postDelayed(scanTimeout, 12_000)
-        main.postDelayed(overallTimeout, 30_000)
+        // Calibration adds a ~4 s measurement.
+        main.postDelayed(overallTimeout, if (onCalibrated != null) 45_000 else 30_000)
     }
 
     private fun isDongle(result: ScanResult): Boolean {
@@ -318,6 +343,13 @@ class ConfigClient(
                 finish("Write rejected (ATT 0x%02x). %s".format(status, hint), false)
                 return
             }
+            if (characteristic.uuid == Config.CALIBRATE_UUID) {
+                // The dongle is measuring now: poll its result.
+                report("Calibrating — keep the phone where it normally sits…")
+                calPolls = 0
+                main.postDelayed({ readCalibration() }, 1000)
+                return
+            }
             writeNext()
         }
     }
@@ -328,7 +360,57 @@ class ConfigClient(
             Config.KEY_ID_UUID -> onKeyIdRead(value, status)
             Config.IDENTITY_UUID -> onIdentityRead(value, status)
             Config.SESSION_UUID -> onSessionRead(value, status)
+            Config.CALIBRATE_UUID -> onCalibrationRead(value, status)
         }
+    }
+
+    private fun readCalibration() {
+        val g = gatt ?: return
+        if (finished) return
+        val ch = g.getService(Config.SERVICE_UUID)?.getCharacteristic(Config.CALIBRATE_UUID)
+        if (ch == null || !g.readCharacteristic(ch)) {
+            calibrationDone(null, "Couldn't read the calibration result")
+        }
+    }
+
+    // status 1 = still measuring, 2 = done (avg RSSI, sample count), 3 = failed.
+    private fun onCalibrationRead(value: ByteArray, status: Int) {
+        if (status != BluetoothGatt.GATT_SUCCESS || value.size < 3) {
+            calibrationDone(null, "Calibration read failed")
+            return
+        }
+        when (value[0].toInt()) {
+            1 -> if (++calPolls < 10) {
+                main.postDelayed({ readCalibration() }, 700)
+            } else {
+                calibrationDone(null, "Calibration timed out")
+            }
+            2 -> calibrationDone(value[1].toInt(), null)   // signed dBm
+            else -> calibrationDone(
+                null, "The dongle didn't hear this phone's beacon — is the beacon on?")
+        }
+    }
+
+    // Replace the queued Green write with the calibrated value (if usable) and
+    // carry on with the rest of the settings either way.
+    private fun calibrationDone(avg: Int?, err: String?) {
+        if (avg != null) {
+            val green = (avg - Config.CAL_MARGIN_DB).coerceIn(-120, 0)
+            if (green > blueForCal) {
+                val i = writeQueue.indexOfFirst { it.uuid == Config.GREEN_THRESHOLD_UUID }
+                if (i >= 0) writeQueue[i] = WriteItem(Config.GREEN_THRESHOLD_UUID, byteArrayOf(green.toByte()))
+                calNote = " Green set to $green dBm (measured $avg)."
+                val cb = onCalibrated
+                main.post { cb?.invoke(green) }
+            } else {
+                calNote = " Calibration measured $avg dBm, too close to Blue ($blueForCal); " +
+                    "Green left unchanged."
+            }
+        } else {
+            calNote = " $err; Green left unchanged."
+        }
+        report("Writing settings…")
+        writeNext()
     }
 
     // Send our beacon key only if the dongle doesn't hold it already. Then read
@@ -432,11 +514,11 @@ class ConfigClient(
             } else if (pairing) {
                 finish(
                     "Saved, and the dongle is now paired with this phone's beacon. " +
-                        "It blinks green 3× once stored.",
+                        "It blinks green 3× once stored.$calNote",
                     true,
                 )
             } else {
-                finish("Saved to dongle. It blinks green 3× once stored.", true)
+                finish("Saved to dongle. It blinks green 3× once stored.$calNote", true)
             }
             return
         }
