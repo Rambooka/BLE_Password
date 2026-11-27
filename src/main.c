@@ -2090,7 +2090,7 @@ static void send_mouse_nudge(void)
  * a Win+L lock / sleep (the Windows sign-in screen is slow to accept input);
  * shorter for a web login prompt on an already-awake PC.  Chosen per type by
  * last_was_lock, so you get both without a setting. */
-#define WAKE_TO_TYPE_LOCKED_MS  1000
+#define WAKE_TO_TYPE_LOCKED_MS  4000
 #define WAKE_TO_TYPE_AWAKE_MS   500
 
 /* Type a stored credential verbatim (unlike type_string, '\n' isn't ENTER). */
