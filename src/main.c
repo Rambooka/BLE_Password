@@ -79,6 +79,7 @@
 #include "beacon_auth.h"
 #include "cfg_crypto.h"
 #include "totp.h"
+#include "proximity.h"
 
 LOG_MODULE_REGISTER(ble_password, LOG_LEVEL_INF);
 
@@ -87,10 +88,26 @@ LOG_MODULE_REGISTER(ble_password, LOG_LEVEL_INF);
 #define DEFAULT_RSSI_GREEN_THRESHOLD (-71)   /* avg RSSI >= this → GREEN (close:  -10 to -77)  */
 #define DEFAULT_RSSI_BLUE_THRESHOLD  (-100)  /* avg RSSI >= this → RED   (far:    -78 to -100) */
                                              /* avg RSSI <  this → BLUE  (gone: below -100)    */
-#define BEACON_TIMEOUT_MS    5000    /* reset to BLUE after this many ms with no sighting */
+#define BEACON_TIMEOUT_MS    5000    /* no sighting for this long → beacon lost (see below) */
 
-/* -> Beacon rate = 100mS from Android phone */
-#define RSSI_SAMPLES         20      /* number of samples in the running average */
+/* The phone advertises every 100 ms.  The RSSI of each accepted beacon goes
+ * through the median filter in proximity.[ch] (PROX_WINDOW_MS of samples). */
+
+/* Scan parameters (fw 1.6.2+).  Duplicate filtering is OFF: with it on the
+ * controller reports an advertiser once and then suppresses its repeats, so the
+ * filter saw only a trickle of the phone's 10 adverts/s and a few unlucky
+ * misses in a row looked like "beacon lost".
+ *  - Normal mode scans CONTINUOUSLY (window == interval; the stock
+ *    BT_LE_SCAN_PASSIVE listens only half the time).  The dongle is USB
+ *    powered, so the receiver may as well stay on.
+ *  - Calibration runs next to a GATT connection, so it keeps the stock 50%
+ *    duty cycle and leaves the radio time for the connection. */
+#define BEACON_SCAN_PARAM \
+	BT_LE_SCAN_PARAM(BT_LE_SCAN_TYPE_PASSIVE, BT_LE_SCAN_OPT_NONE, \
+			 BT_GAP_SCAN_FAST_INTERVAL, BT_GAP_SCAN_FAST_INTERVAL)
+#define CAL_SCAN_PARAM \
+	BT_LE_SCAN_PARAM(BT_LE_SCAN_TYPE_PASSIVE, BT_LE_SCAN_OPT_NONE, \
+			 BT_GAP_SCAN_FAST_INTERVAL, BT_GAP_SCAN_FAST_WINDOW)
 
 #define PASSWORD_MAX_LEN     64
 
@@ -111,8 +128,12 @@ LOG_MODULE_REGISTER(ble_password, LOG_LEVEL_INF);
 
 /* Lock grace (fw 1.6.0+): leaving GREEN by signal strength (RED/BLUE zone)
  * doesn't lock at once — the LED warns for LOCK_GRACE_MS first, and coming back
- * to GREEN cancels it (a body or desk briefly shadowing the phone).  Losing the
- * beacon altogether still locks at BEACON_TIMEOUT_MS. */
+ * to GREEN cancels it (a body or desk briefly shadowing the phone).
+ * Since 1.6.2 the same warning covers a beacon that goes SILENT while GREEN:
+ * BEACON_TIMEOUT_MS without a sighting starts the warning, and the PC locks
+ * LOCK_GRACE_MS after that (8 s of silence in all) unless a beacon is heard
+ * again.  Up to 1.6.1 that case locked at once at BEACON_TIMEOUT_MS, with no
+ * warning — the cause of the "phone in my pocket, PC locks" reports. */
 #define LOCK_GRACE_MS        3000
 
 /* Calibration (fw 1.6.0+, app-driven): while the app is connected (button held)
@@ -120,12 +141,10 @@ LOG_MODULE_REGISTER(ble_password, LOG_LEVEL_INF);
  * the app turns that into the green threshold. */
 #define CAL_MS               4000
 
-/* RSSI sanity bounds (dBm) and zone hysteresis (dB).  The hysteresis is a guard
- * band so an average hovering on a threshold doesn't flip-flop between zones
- * (which would otherwise re-lock the PC repeatedly). */
+/* RSSI sanity bounds (dBm) for the thresholds.  The zone hysteresis is
+ * PROX_HYSTERESIS in proximity.h. */
 #define RSSI_MIN_DBM        (-120)
 #define RSSI_MAX_DBM        (0)
-#define RSSI_HYSTERESIS     (4)
 
 /* ---- Runtime configuration --------------------------------------------- */
 /* The thresholds are loaded from flash at boot.  The SECRETS below are NOT:
@@ -293,8 +312,9 @@ UDC_STATIC_BUF_DEFINE(hid_report, KB_REPORT_COUNT);
 
 /* ---- HID mouse report (fw 1.6.0+) -------------------------------------- */
 /* A second HID interface, used only to wake the PC: a 1-pixel nudge and back
- * wakes the screen and lifts the lock curtain without typing anything into
- * whatever window has focus (the Up-arrow wake could land in a document). */
+ * wakes the screen without typing anything into whatever window has focus.
+ * It does not lift the Windows lock curtain, so the phone-arrived wake follows
+ * the nudges with Up-arrow presses (see wake_fn). */
 static const uint8_t mouse_report_desc[] = HID_MOUSE_REPORT_DESC(2);
 #define MOUSE_REPORT_COUNT 4   /* buttons, X, Y, wheel */
 UDC_STATIC_BUF_DEFINE(mouse_report, MOUSE_REPORT_COUNT);
@@ -303,14 +323,10 @@ static bool mouse_ready;
 
 /* ---- Application state ------------------------------------------------- */
 
-typedef enum {
-	STATE_BLUE = 0,
-	STATE_GREEN,
-	STATE_RED,
-} beacon_state_t;
-
+/* beacon_state_t (STATE_BLUE / STATE_GREEN / STATE_RED) is in proximity.h. */
 static atomic_t current_state = ATOMIC_INIT(STATE_BLUE);
-/* 1 while a lock-grace countdown runs (left GREEN, not locked yet): LED warns. */
+/* 1 while a lock-grace countdown runs (left GREEN, or the beacon went silent
+ * while GREEN; not locked yet): LED warns. */
 static atomic_t lock_pending = ATOMIC_INIT(0);
 static bool hid_ready;
 static const struct device *hid_dev;
@@ -370,35 +386,19 @@ static atomic_t scan_stale_count;  /* verified, but counter not newer (replay / 
 static volatile uint32_t beacon_ctr_last;  /* highest accepted counter */
 static uint32_t beacon_ctr_floor;
 
-/* ---- RSSI running average (ring buffer, BT thread only) ---------------- */
+/* ---- RSSI filter (proximity.[ch]; BT thread only) ----------------------- */
+/* Median of the last PROX_WINDOW_MS of samples.  It needs no reset when the
+ * beacon is lost: old samples age out by time on the next sighting, so only
+ * scan_recv() ever touches it. */
+static struct prox_filter prox;
+static volatile int8_t  rssi_last_level;   /* last filtered level, for the status dump */
+static volatile uint8_t rssi_last_samples; /* samples behind it */
 
-static int8_t  rssi_buf[RSSI_SAMPLES];
-static uint8_t rssi_head;       /* next write index */
-static uint8_t rssi_count;      /* valid samples (0..RSSI_SAMPLES) */
-static volatile int8_t rssi_last_avg; /* last computed average, readable from any context */
-
-static void rssi_reset(void)
-{
-	rssi_head  = 0;
-	rssi_count = 0;
-}
-
-static int8_t rssi_avg_update(int8_t sample)
-{
-	rssi_buf[rssi_head] = sample;
-	rssi_head = (rssi_head + 1) % RSSI_SAMPLES;
-	if (rssi_count < RSSI_SAMPLES) {
-		rssi_count++;
-	}
-
-	int32_t sum = 0;
-	for (uint8_t i = 0; i < rssi_count; i++) {
-		sum += rssi_buf[i];
-	}
-	int8_t avg = (int8_t)(sum / rssi_count);
-	rssi_last_avg = avg;
-	return avg;
-}
+/* Why-did-it-lock diagnostics for the status dump. */
+static atomic_t lock_rssi_count;   /* locks: left GREEN by signal level */
+static atomic_t lock_lost_count;   /* locks: beacon went silent while GREEN */
+static atomic_t beacon_max_gap_ms; /* longest silence between two accepted beacons
+				    * while present; restarts at every dump */
 
 /* ---- Watchdog: fail closed --------------------------------------------- */
 /* If the firmware hangs or crashes, the dongle can't lock the PC when the
@@ -564,17 +564,22 @@ static void lock_fn(struct k_work *w)
 
 K_WORK_DEFINE(lock_work, lock_fn);
 
-/* ---- Phone-arrived wake (mouse-nudge burst) ----------------------------- */
+/* ---- Phone-arrived wake (mouse nudges, then Up arrows) ------------------ */
 /* When the phone's beacon goes from not seen (boot, or lost for
- * BEACON_TIMEOUT_MS) to seen, wake the PC WAKE_PRESS_COUNT times,
- * WAKE_PRESS_GAP_MS apart, to dismiss the lock-screen curtain.  Each wake is a
- * 1-pixel mouse nudge and back (fw 1.6.0+; types nothing), falling back to an
- * Up-arrow press if the mouse interface isn't up.  One wake per run,
- * rescheduling itself, so the system workqueue isn't blocked for the whole
- * burst and it stays serialised with lock_work. */
+ * BEACON_TIMEOUT_MS) to seen, wake the PC in WAKE_NUDGE_COUNT + WAKE_UP_COUNT
+ * steps, WAKE_PRESS_GAP_MS apart:
+ *  - first the mouse nudges (1 pixel and back, fw 1.6.0+): they wake the
+ *    screen without typing anything, but Windows does NOT lift the
+ *    lock-screen curtain for pointer movement;
+ *  - then the Up-arrow presses (fw 1.6.3+): a key press is what brings up the
+ *    sign-in prompt.  They come last so the screen is already awake.
+ * If the mouse interface isn't up, the nudge steps are Up presses too.  One
+ * step per run, rescheduling itself, so the system workqueue isn't blocked for
+ * the whole burst and it stays serialised with lock_work. */
 static void send_mouse_nudge(void);   /* forward declaration */
 
-#define WAKE_PRESS_COUNT   5
+#define WAKE_NUDGE_COUNT   5
+#define WAKE_UP_COUNT      3
 #define WAKE_PRESS_GAP_MS  250
 
 static atomic_t beacon_present = ATOMIC_INIT(0);
@@ -590,7 +595,8 @@ static void wake_fn(struct k_work *w)
 		atomic_set(&wake_presses_left, 0);   /* gone again: stop the burst */
 		return;
 	}
-	if (mouse_ready) {
+	/* The last WAKE_UP_COUNT steps are the Up presses. */
+	if (mouse_ready && atomic_get(&wake_presses_left) > WAKE_UP_COUNT) {
 		send_mouse_nudge();
 	} else {
 		send_key(0, HID_KEY_UP);
@@ -602,7 +608,7 @@ static void wake_fn(struct k_work *w)
 
 static void wake_burst_start(void)
 {
-	atomic_set(&wake_presses_left, WAKE_PRESS_COUNT);
+	atomic_set(&wake_presses_left, WAKE_NUDGE_COUNT + WAKE_UP_COUNT);
 	k_work_reschedule(&wake_work, K_NO_WAIT);
 }
 
@@ -615,6 +621,7 @@ static void lock_grace_fn(struct k_work *w)
 		return;   /* came back to GREEN (or already locked) meanwhile */
 	}
 	LOG_INF("Lock grace expired — locking computer");
+	atomic_inc(&lock_rssi_count);
 	k_work_submit(&lock_work);
 	/* From now on only a NEWER counter counts (see beacon_lost_fn). */
 	beacon_ctr_floor = beacon_ctr_last;
@@ -624,13 +631,35 @@ K_WORK_DELAYABLE_DEFINE(lock_grace_work, lock_grace_fn);
 
 /* ---- Beacon lost timeout ----------------------------------------------- */
 
+static void beacon_lost_fn(struct k_work *w);
+K_WORK_DELAYABLE_DEFINE(beacon_lost_work, beacon_lost_fn);
+
+/* Runs BEACON_TIMEOUT_MS after the last accepted beacon (scan_recv() pushes it
+ * back at every sighting). */
 static void beacon_lost_fn(struct k_work *w)
 {
 	ARG_UNUSED(w);
+	bool was_green = (beacon_state_t)atomic_get(&current_state) == STATE_GREEN;
+
+	/* Silent while GREEN: warn first (LED flicker) and come back in
+	 * LOCK_GRACE_MS.  A few seconds without a packet happens with the phone
+	 * in a pocket behind a body; a green-zone sighting in the grace cancels
+	 * the lock (scan_recv).  GREEN with lock_pending already set means this IS the
+	 * second visit: the level path only sets lock_pending on leaving GREEN.
+	 * The counter floor is untouched until the lock really fires, so a
+	 * sleeping phone (which repeats its counter) can still cancel it. */
+	if (was_green && atomic_cas(&lock_pending, 0, 1)) {
+		LOG_INF("Beacon silent — lock in %d ms", LOCK_GRACE_MS);
+		k_work_reschedule(&beacon_lost_work, K_MSEC(LOCK_GRACE_MS));
+		return;
+	}
+	if (was_green) {
+		atomic_inc(&lock_lost_count);
+	}
+
 	atomic_set(&beacon_present, 0);
 	atomic_set(&lock_pending, 0);              /* locking now: no grace left */
 	(void)k_work_cancel_delayable(&lock_grace_work);
-	rssi_reset();
 	atomic_set(&current_state, STATE_BLUE);
 	LOG_INF("Beacon lost — locking computer");
 	k_work_submit(&lock_work);
@@ -638,8 +667,6 @@ static void beacon_lost_fn(struct k_work *w)
 	 * last one, and a recording of it must not unlock anything). */
 	beacon_ctr_floor = beacon_ctr_last;
 }
-
-K_WORK_DELAYABLE_DEFINE(beacon_lost_work, beacon_lost_fn);
 
 /* ---- Status report on 5-second button hold ----------------------------- */
 
@@ -806,39 +833,38 @@ static void scan_recv(const struct bt_le_scan_recv_info *info,
 	beacon_ctr_last = ctx.ctr;
 	atomic_inc(&scan_match_count);
 
-	/* Record that the configured beacon is present (gates config writes). */
-	last_beacon_seen_ms = k_uptime_get();
+	int64_t now = k_uptime_get();
 
-	/* Not seen -> seen: wake the PC with an Up-arrow burst. */
+	/* Longest silence between two sightings while present: shows in the
+	 * status dump how close the link runs to BEACON_TIMEOUT_MS. */
+	if (atomic_get(&beacon_present)) {
+		int64_t gap = now - last_beacon_seen_ms;
+
+		if (gap > atomic_get(&beacon_max_gap_ms)) {
+			atomic_set(&beacon_max_gap_ms, (atomic_val_t)gap);
+		}
+	}
+
+	/* Record that the configured beacon is present (gates config writes). */
+	last_beacon_seen_ms = now;
+
+	/* Not seen -> seen: wake the PC (mouse nudges, then Up arrows). */
 	if (atomic_cas(&beacon_present, 0, 1)) {
 		LOG_INF("Phone seen — sending wake burst");
 		wake_burst_start();
 	}
 
-	int8_t avg = rssi_avg_update(info->rssi);
+	/* Median of the last PROX_WINDOW_MS, then the zone (hysteresis, and a few
+	 * samples needed before entering GREEN): see proximity.h. */
+	int8_t level = prox_add(&prox, now, info->rssi);
+	uint8_t samples = prox_count(&prox);
 	beacon_state_t prev_state = (beacon_state_t)atomic_get(&current_state);
-	beacon_state_t new_state;
+	beacon_state_t new_state = prox_zone(prev_state, atomic_get(&lock_pending) != 0,
+					     level, samples, rssi_green_threshold,
+					     rssi_blue_threshold);
 
-	/* Apply hysteresis: once in a "closer" zone, require the average to fall a
-	 * few dB below the threshold before dropping back, so a borderline RSSI
-	 * doesn't oscillate between zones (and spam the PC lock). */
-	int8_t green_th = rssi_green_threshold;
-	int8_t blue_th  = rssi_blue_threshold;
-	if (prev_state == STATE_GREEN) {
-		green_th -= RSSI_HYSTERESIS;
-	}
-	if (prev_state == STATE_GREEN || prev_state == STATE_RED) {
-		blue_th -= RSSI_HYSTERESIS;
-	}
-
-	if (avg >= green_th) {
-		new_state = STATE_GREEN;
-	} else if (avg >= blue_th) {
-		new_state = STATE_RED;
-	} else {
-		new_state = STATE_BLUE;
-	}
-
+	rssi_last_level = level;
+	rssi_last_samples = samples;
 	atomic_set(&current_state, new_state);
 
 	/* Leaving the close (GREEN) zone — stepping back to RED or dropping
@@ -855,8 +881,8 @@ static void scan_recv(const struct bt_le_scan_recv_info *info,
 
 	k_work_reschedule(&beacon_lost_work, K_MSEC(BEACON_TIMEOUT_MS));
 
-	LOG_DBG("beacon ctr=%u RSSI=%d avg=%d state=%d", ctx.ctr, info->rssi, avg,
-		new_state);
+	LOG_DBG("beacon ctr=%u RSSI=%d level=%d n=%u state=%d", ctx.ctr, info->rssi,
+		level, samples, new_state);
 }
 
 static struct bt_le_scan_cb scan_cbs = {
@@ -1392,7 +1418,7 @@ static void cal_start_fn(struct k_work *w)
 	ARG_UNUSED(w);
 	cal_sum = 0;
 	cal_n = 0;
-	int err = bt_le_scan_start(BT_LE_SCAN_PASSIVE, cal_found);
+	int err = bt_le_scan_start(CAL_SCAN_PARAM, cal_found);
 
 	if (err && err != -EALREADY) {
 		LOG_WRN("Calibration scan failed (%d)", err);
@@ -2363,7 +2389,7 @@ static void ble_init_thread_fn(void *a, void *b, void *c)
 
 	ret = -1;
 	for (int attempt = 0; attempt < 5; attempt++) {
-		ret = bt_le_scan_start(BT_LE_SCAN_PASSIVE, NULL);
+		ret = bt_le_scan_start(BEACON_SCAN_PARAM, NULL);
 		if (ret == 0 || ret == -EALREADY) {
 			ret = 0;
 			break;
@@ -2516,13 +2542,22 @@ static void type_full_status(void)
 		 rssi_green_threshold, rssi_blue_threshold, stn,
 		 atomic_get(&lock_pending) ? "(locking)" : "", (long long)since);
 	type_string(line);
-	/* "averaged_" so it isn't mistaken for a setting.  Once the beacon has
-	 * timed out the last average is stale, so say "gone" instead. */
+	/* "averaged_" so it isn't mistaken for a setting (since 1.6.2 it is the
+	 * median of the last PROX_WINDOW_MS; samples= is how many beacons that
+	 * was).  Once the beacon has timed out the level is stale, so say "gone". */
 	if (since >= BEACON_TIMEOUT_MS) {
 		snprintf(line, sizeof(line), "averaged_rssi=gone\n");
 	} else {
-		snprintf(line, sizeof(line), "averaged_rssi=%d\n", (int)rssi_last_avg);
+		snprintf(line, sizeof(line), "averaged_rssi=%d samples=%d\n",
+			 (int)rssi_last_level, (int)rssi_last_samples);
 	}
+	type_string(line);
+	/* Why it locked: by signal level, or because the beacon went silent while
+	 * GREEN.  max_gap_ms = longest silence between two sightings since the
+	 * previous dump (the lock warning starts at BEACON_TIMEOUT_MS). */
+	snprintf(line, sizeof(line), "locks_rssi=%ld locks_lost=%ld max_gap_ms=%ld\n",
+		 (long)atomic_get(&lock_rssi_count), (long)atomic_get(&lock_lost_count),
+		 (long)atomic_set(&beacon_max_gap_ms, 0));
 	type_string(line);
 }
 

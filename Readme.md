@@ -11,7 +11,7 @@ is from its signal strength:
 - **Phone close + 2 taps** → your current **2FA (TOTP) code** + Enter (fw 1.6.0+).
 - **Phone close + 3 / 4 taps** → login 3 / login 4 (fw 1.6.0+).
 - **Phone walks away** (or its beacon disappears) → the dongle presses **Win+L** and locks the PC, after a short LED warning (fw 1.6.0+).
-- **Phone comes back into range** (beacon seen again after being gone) → the dongle nudges the **mouse** 5 times, 250 ms apart, to wake the PC (fw 1.6.0+; 1.5.0 pressed Up arrow).
+- **Phone comes back into range** (beacon seen again after being gone) → the dongle nudges the **mouse** 5 times, then presses **Up arrow** 3 times, 250 ms apart, to wake the PC and bring up the sign-in prompt (fw 1.6.3+; 1.6.0–1.6.2 only nudged the mouse).
 
 A companion Android app (in [`android/`](android/)) broadcasts the beacon,
 configures the dongle over BLE, and carries the dongle firmware so the dongle
@@ -75,8 +75,13 @@ PC will lock — until you nudge it; that's why it's off unless you turn it on.
 | 3 green blinks | Pairing complete (password + beacon key received) |
 | 6 fast red blinks | Threshold values rejected (e.g. green ≤ blue); defaults used |
 
-Zones use an averaged RSSI with 4 dB of hysteresis, so a borderline signal
-doesn't flicker between zones.
+Zones use a filtered RSSI with 4 dB of hysteresis, so a borderline signal
+doesn't flicker between zones. Since fw 1.6.2 the filter is the **median of the
+last 3 s** of beacons (it was a 20-sample mean): up to half of those packets can
+be glitches — a body or desk shadowing the phone, a stray reflection — without
+moving the result, and the zone needs 3 beacons before it will enter green. The
+dongle also scans continuously with duplicate filtering off, so it hears nearly
+all of the phone's 10 beacons a second instead of a trickle.
 
 The Raytac MDBT50Q-RX dongle has a single LED, so it shows the same states as
 blink patterns: slow blink = config window, solid = close, fast blink = far,
@@ -100,14 +105,22 @@ gesture, acted on 0.4 s after the last tap (fw 1.6.0+):
 **Locking.** Leaving the green zone starts a **3-second lock warning** (LED
 flickers green/red); the PC locks with Win+L unless the phone is back in green
 by then (a body or desk briefly shadowing the phone no longer locks you out).
-Losing the beacon altogether for 5 s still locks at once.
+Losing the beacon altogether gets the same warning (fw 1.6.2+): after 5 s of
+silence the LED flickers, and the PC locks 3 s later (8 s in all) unless a
+beacon is heard again. Up to 1.6.1 it locked at once at 5 s, which could lock
+you out with the phone in a pocket.
 
 **Waking (fw 1.5.0+).** When the beacon is seen again after being lost (or for
-the first time after boot/pairing), the dongle wakes the PC 5 times, 250 ms
-apart, to lift the lock-screen curtain. Since 1.6.0 each wake is a 1-pixel
-**mouse nudge** (a second USB HID interface), so nothing is typed into whatever
-window has focus; 1.5.0 pressed Up arrow. It fires on the first valid sighting
-at any signal strength. The typing gestures also wake the PC with a nudge first.
+the first time after boot/pairing), the dongle wakes the PC: 5 **mouse nudges**
+(1 pixel and back, on a second USB HID interface) and then 3 **Up-arrow**
+presses, all 250 ms apart (about 2 s in total). The nudges wake the screen
+without typing anything; the Up presses (fw 1.6.3+) are what lift the Windows
+lock-screen curtain and bring up the sign-in prompt, which pointer movement
+alone doesn't do. 1.5.0 pressed Up 5 times; 1.6.0–1.6.2 only nudged the mouse.
+It fires on the first valid sighting at any signal strength. Note the Up presses
+go to whatever has focus if the PC isn't locked at that moment (e.g. right after
+you plug the dongle in and pair it). The typing gestures also wake the PC with a
+nudge first.
 
 **2FA codes.** Paste the site's 2FA *secret* (the base32 text shown under the
 QR code, e.g. `JBSW Y3DP EHPK 3PXP`) into the app. The dongle gets the raw key
@@ -146,7 +159,8 @@ password=C***7
 username2=jsmith
 password2=(not set)
 green=-76 blue=-100 state=GREEN seen_ago=120
-averaged_rssi=-58
+averaged_rssi=-58 samples=29
+locks_rssi=0 locks_lost=0 max_gap_ms=310
 ```
 
 - **Passwords are never typed out in full.** You see only the first and last character (`C***7`), enough to tell which password is stored. Passwords under 4 characters show as `***`. These lines, and username 2, appear only while the phone is in the green zone; otherwise you get `password=(hidden: phone not in range)`.
@@ -155,7 +169,8 @@ averaged_rssi=-58
 - `beacons` counts rolling beacons from any phone. `match` counts yours, verified and fresh. `stale` counts yours with an old counter (a sleeping phone, or a replay).
 - `beacon_key` is the paired phone's ID. The app shows the same ID.
 - `ident` is the first bytes of the dongle's own identity key (fw 1.4.0+). It's fixed per dongle and stays the same across reboots; the app pins it to recognise this dongle.
-- `averaged_rssi` is the running average the zones are based on. It reads `gone` once the beacon hasn't been seen for 5 s.
+- `averaged_rssi` is the filtered level the zones are based on (fw 1.6.2+: the median of the last 3 s; `samples` is how many beacons that was — about 30 with a good link). It reads `gone` once the beacon hasn't been seen for 5 s.
+- `locks_rssi` / `locks_lost` (fw 1.6.2+) count the locks since boot by cause: the level left the green zone, or the beacon went silent while green. `max_gap_ms` is the longest silence between two beacons since the previous dump; the lock warning starts at 5000.
 - `confirmed=0` means MCUboot will roll back to the previous firmware on the next reset.
 
 ### Configuring with the app

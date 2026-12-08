@@ -4,7 +4,8 @@
 # Each tests\host\*_test.c is linked with every pure-C module below.
 param([string]$Gcc = 'C:\Strawberry\c\bin\gcc.exe')
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$modules = @("$repo\src\beacon_auth.c", "$repo\src\cfg_crypto.c", "$repo\src\totp.c")
+$modules = @("$repo\src\beacon_auth.c", "$repo\src\cfg_crypto.c", "$repo\src\totp.c",
+             "$repo\src\proximity.c")
 $failed = $false
 foreach ($test in Get-ChildItem $PSScriptRoot -Filter '*_test.c') {
     $exe = Join-Path ([IO.Path]::GetTempPath()) ("ble_password_" + $test.BaseName + '.exe')
