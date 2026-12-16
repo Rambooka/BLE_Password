@@ -120,7 +120,9 @@ alone doesn't do. 1.5.0 pressed Up 5 times; 1.6.0–1.6.2 only nudged the mouse.
 It fires on the first valid sighting at any signal strength. Note the Up presses
 go to whatever has focus if the PC isn't locked at that moment (e.g. right after
 you plug the dongle in and pair it). The typing gestures also wake the PC with a
-nudge first.
+nudge first, then wait 0.5 s before typing (fw 1.6.4+; 1.6.1–1.6.3 waited 4 s
+after a lock, which the Up presses made unnecessary because the password box is
+already showing when you sit down).
 
 **2FA codes.** Paste the site's 2FA *secret* (the base32 text shown under the
 QR code, e.g. `JBSW Y3DP EHPK 3PXP`) into the app. The dongle gets the raw key

@@ -546,19 +546,11 @@ static void type_full_status(void); /* forward declaration */
 
 /* ---- Win+L lock work (runs in system work queue, safe to sleep) -------- */
 
-/* Set when the last HID action was a Win+L lock, cleared when we next type.
- * The typing path waits longer after the wake nudge when coming from a lock (a
- * Windows sign-in from a locked/sleeping screen is slow to accept input) than
- * for a web prompt on an already-awake PC.  Starts 1: the first type after
- * boot is treated as a sign-in. */
-static atomic_t last_was_lock = ATOMIC_INIT(1);
-
 static void lock_fn(struct k_work *w)
 {
 	ARG_UNUSED(w);
 	if (hid_ready) {
 		send_key(HID_KBD_MODIFIER_LEFT_UI, HID_KEY_L);
-		atomic_set(&last_was_lock, 1);
 	}
 }
 
@@ -2112,12 +2104,14 @@ static void send_mouse_nudge(void)
 
 /* ---- Password typing thread -------------------------------------------- */
 
-/* Delay after the wake nudge before typing starts.  Longer when unlocking from
- * a Win+L lock / sleep (the Windows sign-in screen is slow to accept input);
- * shorter for a web login prompt on an already-awake PC.  Chosen per type by
- * last_was_lock, so you get both without a setting. */
-#define WAKE_TO_TYPE_LOCKED_MS  4000
-#define WAKE_TO_TYPE_AWAKE_MS   500
+/* Delay after the wake nudge before typing starts.  Up to 1.6.3 this was 4 s
+ * when the last HID action was a Win+L lock, because the Windows sign-in
+ * screen was slow to accept input from behind the lock curtain.  Since 1.6.3
+ * the phone-arrived wake presses Up, so the password box is already showing
+ * by the time the button is pressed and one short delay does for both a
+ * sign-in and a web prompt.  (If the curtain IS up - e.g. it came back after
+ * a minute idle - the first characters are lost; press the button again.) */
+#define WAKE_TO_TYPE_MS  500
 
 /* Type a stored credential verbatim (unlike type_string, '\n' isn't ENTER). */
 static void type_secret(const char *s)
@@ -2147,17 +2141,12 @@ static void type_thread_fn(void *a, void *b, void *c)
 
 		/* Wake Windows first: a mouse nudge types nothing into the focused
 		 * field (fall back to Up arrow if the mouse interface isn't up). */
-		bool from_lock = atomic_get(&last_was_lock);
-
 		if (mouse_ready) {
 			send_mouse_nudge();
 		} else {
 			send_key(0, HID_KEY_UP);
 		}
-		/* Unlocking from a lock/sleep needs longer to settle than a prompt on
-		 * an already-awake PC; see last_was_lock. */
-		k_msleep(from_lock ? WAKE_TO_TYPE_LOCKED_MS : WAKE_TO_TYPE_AWAKE_MS);
-		atomic_set(&last_was_lock, 0);   /* typing now → the PC is awake */
+		k_msleep(WAKE_TO_TYPE_MS);
 
 		int which = (int)atomic_get(&type_which);
 
